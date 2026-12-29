@@ -1,0 +1,17 @@
+export const COLOURS = [
+  'Red',
+  'Maroon',
+  'Pink',
+  'Orange',
+  'Yellow',
+  'Green',
+  'Blue',
+  'Navy',
+  'Purple',
+  'Black',
+  'White',
+  'Cream',
+  'Grey',
+  'Brown',
+  'Multicolour',
+];
