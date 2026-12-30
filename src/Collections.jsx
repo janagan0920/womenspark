@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { loadCatalog } from './db';
+import { loadCatalog, getItemImages } from './db';
 import { GROUPS, CATS, catSlug } from './categories';
 import { SLEEVES, SIZES, NECKS, FABRICS, OCCASIONS, hasSleeveAndNeck } from './filters';
 import { NAME, PHONE } from './shop-config';
+import { getOfferInfo } from './price';
 import { useReveal } from './effects';
 import MiniSelect from './MiniSelect';
 
@@ -30,16 +31,55 @@ const CAT_OPTIONS = [
 ];
 
 const F_ICONS = {
-  grid: <svg className="f-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>,
-  filter: <svg className="f-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>,
-  sort: <svg className="f-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7 15l5 5 5-5"/><path d="M7 9l5-5 5 5"/></svg>,
-  chev: <svg className="f-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>,
-  x: <svg className="f-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>,
+  grid: <svg className="f-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" /><rect x="3" y="14" width="7" height="7" rx="1" /></svg>,
+  filter: <svg className="f-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" /></svg>,
+  sort: <svg className="f-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M7 15l5 5 5-5" /><path d="M7 9l5-5 5 5" /></svg>,
+  chev: <svg className="f-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>,
+  x: <svg className="f-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M18 6L6 18" /><path d="M6 6l12 12" /></svg>,
+  arrow: <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>,
+  wa: <svg className="pcard-wa-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M21 11.5a8.5 8.5 0 0 1-12.5 7.5L3 20.5l1.5-5.3A8.5 8.5 0 1 1 21 11.5z" /><path d="M9.3 9.2c.2-.4.4-.4.7-.4h.5c.2 0 .4.1.5.4l.7 1.6c.1.2 0 .5-.1.6l-.5.6c-.1.1-.1.3 0 .5.4.7 1 1.3 1.7 1.7.2.1.4.1.5 0l.6-.5c.1-.1.4-.2.6-.1l1.6.7c.3.1.4.3.4.5v.5c0 .3 0 .5-.4.7-.6.3-1.4.4-2.4.1-1.9-.6-3.7-2.4-4.3-4.3-.3-1-.2-1.8.1-2.4z" /></svg>,
 };
 
 function DragRow({ children }) {
   const ref = useRef(null);
   const st = useRef({ down: false, startX: 0, scrollLeft: 0, moved: false });
+  const [nav, setNav] = useState({ overflows: false, canLeft: false, canRight: false });
+
+  function syncNav() {
+    const el = ref.current;
+    if (!el) return;
+    const overflows = el.scrollWidth > el.clientWidth + 2;
+    const canLeft = overflows && el.scrollLeft > 2;
+    const canRight = overflows && el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setNav(prev =>
+      prev.overflows === overflows && prev.canLeft === canLeft && prev.canRight === canRight
+        ? prev
+        : { overflows, canLeft, canRight }
+    );
+  }
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    syncNav();
+    el.addEventListener('scroll', syncNav, { passive: true });
+    addEventListener('resize', syncNav);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncNav) : null;
+    if (ro) ro.observe(el);
+    return () => {
+      el.removeEventListener('scroll', syncNav);
+      removeEventListener('resize', syncNav);
+      if (ro) ro.disconnect();
+    };
+  }, [children]);
+
+  function scrollStep(dir) {
+    const el = ref.current;
+    if (!el) return;
+    const card = el.querySelector('.cat-card');
+    const step = card ? (card.offsetWidth + 22) * 1.5 : el.clientWidth * 0.6;
+    el.scrollBy({ left: dir * step, behavior: 'smooth' });
+  }
 
   function onPointerDown(e) {
     if (e.pointerType !== 'mouse') return;
@@ -71,16 +111,40 @@ function DragRow({ children }) {
     }
   }
 
-  return <div
-    className="line-row"
-    ref={ref}
-    onPointerDown={onPointerDown}
-    onPointerMove={onPointerMove}
-    onPointerUp={end}
-    onPointerLeave={end}
-    onPointerCancel={end}
-    onClickCapture={onClickCapture}
-  >{children}</div>;
+  return <div className="carousel-wrap">
+    {nav.overflows && (
+      <button
+        type="button"
+        className={`car-btn is-prev${nav.canLeft ? '' : ' is-hide'}`}
+        aria-label="Scroll left"
+        disabled={!nav.canLeft}
+        onClick={() => scrollStep(-1)}
+      >
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6" /></svg>
+      </button>
+    )}
+    <div
+      className={`line-row cat-row${nav.overflows ? ' is-overflow' : ' is-fit'}`}
+      ref={ref}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onPointerUp={end}
+      onPointerLeave={end}
+      onPointerCancel={end}
+      onClickCapture={onClickCapture}
+    >{children}</div>
+    {nav.overflows && (
+      <button
+        type="button"
+        className={`car-btn is-next${nav.canRight ? '' : ' is-hide'}`}
+        aria-label="Scroll right"
+        disabled={!nav.canRight}
+        onClick={() => scrollStep(1)}
+      >
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6" /></svg>
+      </button>
+    )}
+  </div>;
 }
 
 export default function Collections({ page }) {
@@ -224,6 +288,7 @@ export default function Collections({ page }) {
   const waEmpty = `https://wa.me/${PHONE}?text=${encodeURIComponent(`Hello ${NAME}, I would like to enquire about ${activeGroup?.name || catName || 'your collections'}.`)}`;
   const isFiltering = sort !== 'newest' || facetCount > 0;
   const hasAnySelection = isFiltering || !isAll;
+  const showCards = !isFiltering && (isAll || Boolean(activeGroup));
 
   const facetGroups = useMemo(() => {
     const groups = [];
@@ -291,13 +356,19 @@ export default function Collections({ page }) {
     const s = catSlug(c);
     const catItems = items.filter(it => catSlug(it.category || '') === s);
     const thumb = catItems.find(it => it.image)?.image;
-    return <a key={c} className="line-card" href={`#/category/${s}`}>
+    const countLabel = catItems.length > 0
+      ? `${catItems.length} ${catItems.length === 1 ? 'style' : 'styles'}`
+      : 'Coming soon';
+    return <a key={c} className={`line-card cat-card${thumb ? '' : ' is-placeholder'}`} href={`#/category/${s}`}>
       <div className="line-pic">
         <img src={thumb || '/logo.png'} alt={c} loading="lazy" />
       </div>
       <div className="line-name">
-        {c}
-        {catItems.length > 0 && <small>{catItems.length} {catItems.length === 1 ? 'style' : 'styles'}</small>}
+        <div className="line-name-txt">
+          <span className="line-title">{c}</span>
+          <small className={catItems.length === 0 ? 'is-soon' : ''}>{countLabel}</small>
+        </div>
+        <span className="pcard-arr cat-card-arr" aria-hidden="true">{F_ICONS.arrow}</span>
       </div>
     </a>;
   };
@@ -390,7 +461,7 @@ export default function Collections({ page }) {
           )}
         </div>
 
-        <button type="button" className="fclear mf-clear" disabled={!hasAnySelection} aria-label="Clear filters" onClick={clear}>
+        <button type="button" className={`fclear mf-clear${hasAnySelection ? ' is-active' : ''}`} disabled={!hasAnySelection} aria-label="Clear filters" onClick={clear}>
           {F_ICONS.x}
           <span>Clear filters</span>
         </button>
@@ -429,27 +500,51 @@ export default function Collections({ page }) {
         )}
       </div>
 
-      {!isFiltering && isAll && GROUPS.map(g => <div key={g.slug} className="cat-group">
-        <h3 className="group-title">{g.name}</h3>
+      {showCards && isAll && GROUPS.map(g => <div key={g.slug} className="cat-group">
+        <div className="group-head">
+          <h3 className="group-title">{g.name}</h3>
+          <span className="group-line" aria-hidden="true" />
+          <a className="group-explore" href={`#/collections/${g.slug}`}>Explore →</a>
+        </div>
         <DragRow>{g.cats.map(renderCatCard)}</DragRow>
       </div>)}
-      {!isFiltering && activeGroup && <DragRow>{activeGroup.cats.map(renderCatCard)}</DragRow>}
+      {showCards && activeGroup && <DragRow>{activeGroup.cats.map(renderCatCard)}</DragRow>}
       {err && <p>Collections could not load. Please refresh.</p>}
-      {!loading && !err && list.length === 0 && Boolean(slug) && !isAll && !activeGroup && !isFiltering && <div className="empty-cat">
+      {!loading && !err && !showCards && list.length === 0 && Boolean(slug) && !isFiltering && <div className="empty-cat">
         <img src="/logo.png" alt={NAME} loading="lazy" />
         <p>New styles coming soon</p>
         <a className="btn" href={waEmpty} target="_blank" rel="noreferrer">Enquire on WhatsApp</a>
       </div>}
-      {!loading && !err && list.length === 0 && isFiltering && <p className="empty">No matching styles</p>}
-      {list.length > 0 && <div className="grid">{list.map((c, i) => <a key={c.id} href={`#/product/${encodeURIComponent(c.id)}`} className="card reveal" style={{ transitionDelay: (i % 3) * .12 + 's' }}>
-        <div className="pic" style={{ background: c.color || '#b4546a' }}>
-          {c.image && <img src={c.image} alt={c.name || c.category || 'Collection'} loading="lazy" />}
-          {c.sold_out && <span className="sold-badge">Sold out</span>}
-        </div>
-        <strong className="card-title">{c.name || c.category || 'Collection'}</strong>
-        {c.category && c.name && c.category !== c.name && <p>{c.category}</p>}
-        {c.price != null && c.price !== '' && <strong className="card-price">₹{c.price}</strong>}
-      </a>)}</div>}
+      {!loading && !err && !showCards && list.length === 0 && isFiltering && <p className="empty">No matching styles</p>}
+      {!showCards && list.length > 0 && <div className="pgrid">{list.map((c, i) => {
+        const title = c.category || c.name || 'Collection';
+        const desc = c.note && String(c.note).trim() ? String(c.note).trim() : '';
+        const offer = getOfferInfo(c.price, c.original_price);
+        const prodHash = `#/product/${encodeURIComponent(c.id)}`;
+        const mainImg = getItemImages(c)[0];
+        return <a key={c.id} href={prodHash} className="pcard reveal" style={{ transitionDelay: (i % 4) * .05 + 's' }}>
+          <div className="pphoto" style={{ background: c.color || '#f3e3d3' }}>
+            {mainImg
+              ? <img src={mainImg} alt={c.name || title} loading="lazy" />
+              : <img src="/logo.png" alt={title} className="is-logo" loading="lazy" />}
+            {c.sold_out && <span className="pcard-sold">Sold out</span>}
+          </div>
+          <div className="pinfo">
+            <strong>{title}</strong>
+            <p>{desc}</p>
+            <div className="pinfo-foot">
+              {offer.sellingStr
+                ? <div className="price">
+                    <span>{offer.sellingStr}</span>
+                    {offer.hasOffer && <del>{offer.origStr}</del>}
+                    {offer.hasOffer && offer.pctOff > 0 && <span className="off">{offer.pctOff}% off</span>}
+                  </div>
+                : <span />}
+              <span className="pcard-arr" aria-hidden="true">{F_ICONS.arrow}</span>
+            </div>
+          </div>
+        </a>;
+      })}</div>}
     </div>
   </section>;
 }

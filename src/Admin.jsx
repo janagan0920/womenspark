@@ -1,11 +1,35 @@
 import {useEffect,useRef,useState} from 'react';
-import {db,load} from './db';
+import {db,load,getItemImages} from './db';
 import {GROUPS,CATS} from './categories';
 import {COLOURS} from './colours';
 import {SLEEVES,SIZES,NECKS,FABRICS,OCCASIONS,hasSleeveAndNeck} from './filters';
 import {NAME} from './shop-config';
+import {parsePrice,getOfferInfo} from './price';
 
 const EMPTY_MEAS={bust:'',waist:'',hip:'',length:''};
+const MAX_PHOTOS=5;
+
+const TRASH_ICON=(
+ <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+  <polyline points="3 6 5 6 21 6"/>
+  <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+  <path d="M10 11v6"/><path d="M14 11v6"/>
+  <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/>
+ </svg>
+);
+
+function storageNameFromUrl(url){
+ if(!url||typeof url!=='string')return null;
+ const parts=url.split('/storage/v1/object/public/photos/');
+ if(parts.length===2)return parts[1].split('?')[0];
+ const fallback=url.split('/').pop()?.split('?')[0];
+ return fallback||null;
+}
+
+async function deleteStorageUrls(urls){
+ const names=[...new Set(urls.map(storageNameFromUrl).filter(Boolean))];
+ if(names.length&&db)await db.storage.from('photos').remove(names);
+}
 
 async function resizePhoto(file){
  const bmp=await createImageBitmap(file);
@@ -21,17 +45,53 @@ async function resizePhoto(file){
  }
 }
 
+function validatePriceAndDesc(rawPrice,rawOrig,rawNote){
+ const note=String(rawNote||'').trim();
+ if(!note)return {error:'Please enter a description.'};
+ const price=parsePrice(rawPrice);
+ const originalPrice=parsePrice(rawOrig);
+ if(price===null)return {error:'Please enter a selling Price ₹.'};
+ if(Number.isNaN(price)||price<=0)return {error:'Price ₹ must be a positive number.'};
+ if(Number.isNaN(originalPrice)||(originalPrice!==null&&originalPrice<=0))return {error:'Original Price / MRP ₹ must be a positive number.'};
+ if(originalPrice!==null&&originalPrice<=price)return {error:'Original Price / MRP must be higher than selling Price ₹.'};
+ return {note,price,originalPrice,error:''};
+}
+
+function PhotoStrip({photos,onAdd,onRemove,onSetMain,inputId,fileRef}){
+ return <div className="adm-photos">
+  <input ref={fileRef} id={inputId} type="file" accept="image/*" multiple onChange={onAdd} className="adm-file-hidden"/>
+  <div className="adm-photo-grid">
+   {photos.map((p,i)=><div key={p.key} className={`adm-photo-tile${i===0?' is-main':''}`}>
+    <img src={p.url} alt={`Photo ${i+1}`}/>
+    {i===0
+     ?<span className="adm-main-tag">Main</span>
+     :<button type="button" className="adm-set-main" onClick={()=>onSetMain(i)}>Set as main</button>}
+    <button type="button" className="adm-photo-del" aria-label={`Remove photo ${i+1}`} onClick={()=>onRemove(i)}>✕</button>
+   </div>)}
+   {photos.length<MAX_PHOTOS&&<label htmlFor={inputId} className="adm-upload-tile">
+    <strong>+ Add photo{photos.length>0?'s':''}</strong>
+    <span>{photos.length}/{MAX_PHOTOS} · 3:4 portrait</span>
+   </label>}
+  </div>
+  <small className="adm-hint">Up to 5 photos, auto-compressed under 300 KB. First photo is the main image.</small>
+ </div>;
+}
+
 export default function Admin(){
  const [user,setUser]=useState(null);
  const [items,setItems]=useState([]);
  const [notice,setNotice]=useState(null);
  const [busy,setBusy]=useState(false);
- const [preview,setPreview]=useState('');
- const [photoFile,setPhotoFile]=useState(null);
+ const [savingEdit,setSavingEdit]=useState(false);
+ const [addPhotos,setAddPhotos]=useState([]); // {key, url, file}
  const [soldOut,setSoldOut]=useState(false);
  const [sizeData,setSizeData]=useState({});
  const [formCat,setFormCat]=useState('');
+ const [formErr,setFormErr]=useState('');
+ const [editingItem,setEditingItem]=useState(null);
+ const [editState,setEditState]=useState(null);
  const fileRef=useRef(null);
+ const editFileRef=useRef(null);
  const showFormSN=hasSleeveAndNeck({category:formCat});
 
  const showErr=text=>setNotice(text?{type:'error',text}:null);
@@ -49,13 +109,46 @@ export default function Admin(){
   return()=>data.subscription.unsubscribe();
  },[]);
 
- useEffect(()=>()=>{if(preview)URL.revokeObjectURL(preview)},[preview]);
+ useEffect(()=>{
+  if(!editingItem)return;
+  const prev=document.body.style.overflow;
+  document.body.style.overflow='hidden';
+  const onKey=e=>{if(e.key==='Escape')closeEdit()};
+  addEventListener('keydown',onKey);
+  return()=>{
+   document.body.style.overflow=prev;
+   removeEventListener('keydown',onKey);
+  };
+ },[editingItem]);
 
- function onPhoto(e){
-  if(preview)URL.revokeObjectURL(preview);
-  const file=e.target.files?.[0]||null;
-  setPhotoFile(file);
-  setPreview(file?URL.createObjectURL(file):'');
+ function addFilesTo(setter,list,inputEl){
+  const files=Array.from(list||[]);
+  if(!files.length)return;
+  setter(prev=>{
+   const room=MAX_PHOTOS-prev.length;
+   const chosen=files.slice(0,Math.max(0,room));
+   const added=chosen.map(file=>({key:crypto.randomUUID(),url:URL.createObjectURL(file),file,isNew:true}));
+   return [...prev,...added];
+  });
+  if(inputEl)inputEl.value='';
+ }
+
+ function removePhotoAt(setter,index){
+  setter(prev=>{
+   const target=prev[index];
+   if(target?.isNew)URL.revokeObjectURL(target.url);
+   return prev.filter((_,i)=>i!==index);
+  });
+ }
+
+ function setMainAt(setter,index){
+  setter(prev=>{
+   if(index<=0||index>=prev.length)return prev;
+   const next=[...prev];
+   const [picked]=next.splice(index,1);
+   next.unshift(picked);
+   return next;
+  });
  }
 
  function toggleSize(size){
@@ -71,6 +164,44 @@ export default function Admin(){
 
  function setMeas(size,field,val){
   setSizeData(prev=>({...prev,[size]:{...prev[size],[field]:val}}));
+ }
+
+ function startEdit(c){
+  const existingSizes=Array.isArray(c.size_chart)?c.size_chart:[];
+  const existingImgs=getItemImages(c).map(url=>({key:url+':'+Math.random(),url,file:null,isNew:false}));
+  setEditingItem(c);
+  setEditState({
+   photos:existingImgs,
+   origUrls:getItemImages(c),
+   category:c.category||'',
+   price:c.price!=null&&c.price!==''?String(c.price):'',
+   original_price:c.original_price!=null&&c.original_price!==''?String(c.original_price):'',
+   note:c.note||'',
+   sizes:existingSizes.map(r=>r?.size).filter(Boolean),
+   sizeMap:Object.fromEntries(existingSizes.filter(r=>r?.size).map(r=>[r.size,r])),
+   colour:c.colour||'',
+   fabric:c.fabric||'',
+   sleeve:c.sleeve||'',
+   neck:c.neck||'',
+   occasion:c.occasion||'',
+   error:''
+  });
+ }
+
+ function closeEdit(){
+  if(editState?.photos){
+   editState.photos.forEach(p=>{if(p.isNew)URL.revokeObjectURL(p.url)});
+  }
+  setEditingItem(null);
+  setEditState(null);
+ }
+
+ function toggleEditSize(sz){
+  setEditState(prev=>{
+   const has=prev.sizes.includes(sz);
+   const sizes=has?prev.sizes.filter(x=>x!==sz):[...prev.sizes,sz];
+   return {...prev,sizes,error:''};
+  });
  }
 
  if(!db)return <main className="adm-shell admin-login">
@@ -90,19 +221,37 @@ export default function Admin(){
   if(error)showErr(error.message);
  }
 
+ async function uploadPhotoList(photoEntries){
+  const urls=[];
+  for(const p of photoEntries){
+   if(p.isNew&&p.file){
+    const blob=await resizePhoto(p.file);
+    const path=crypto.randomUUID()+'.jpg';
+    const up=await db.storage.from('photos').upload(path,blob,{contentType:'image/jpeg'});
+    if(up.error)throw up.error;
+    urls.push(db.storage.from('photos').getPublicUrl(path).data.publicUrl);
+   }else{
+    urls.push(p.url);
+   }
+  }
+  return urls;
+ }
+
  async function add(e){
   e.preventDefault();
   const form=e.target,f=new FormData(form);
-  if(!photoFile||!photoFile.size){showErr('Please upload a product photo.');return}
+  setFormErr('');
+  if(!addPhotos.length){
+   const msg='Please upload at least one product photo.';
+   setFormErr(msg);showErr(msg);return;
+  }
+  const v=validatePriceAndDesc(f.get('price'),f.get('original_price'),f.get('note'));
+  if(v.error){
+   setFormErr(v.error);showErr(v.error);return;
+  }
   setBusy(true);setNotice(null);
   try{
-   const blob=await resizePhoto(photoFile);
-   const path=crypto.randomUUID()+'.jpg';
-   const up=await db.storage.from('photos').upload(path,blob,{contentType:'image/jpeg'});
-   if(up.error)throw up.error;
-   const image=db.storage.from('photos').getPublicUrl(path).data.publicUrl;
-   const rawPrice=f.get('price');
-   const price=rawPrice!==null&&String(rawPrice).trim()!==''?Number(rawPrice):null;
+   const urls=await uploadPhotoList(addPhotos);
    const size_chart=SIZES
     .filter(s=>sizeData[s])
     .map(s=>({
@@ -114,10 +263,12 @@ export default function Admin(){
     }));
    const payload={
     name:null,
-    note:f.get('note')||null,
-    price,
+    note:v.note,
+    price:v.price,
+    original_price:v.originalPrice,
     category:f.get('category'),
-    image,
+    image:urls[0]||null,
+    images:urls,
     fabric:String(f.get('fabric')||'').trim()||null,
     colour:String(f.get('colour')||'').trim()||null,
     sleeve:showFormSN?(String(f.get('sleeve')||'').trim()||null):null,
@@ -130,11 +281,12 @@ export default function Admin(){
    const {error}=await db.from('collections').insert(payload);
    if(error)throw error;
    form.reset();
-   if(preview){URL.revokeObjectURL(preview);setPreview('')}
-   setPhotoFile(null);
+   addPhotos.forEach(p=>{if(p.isNew)URL.revokeObjectURL(p.url)});
+   setAddPhotos([]);
    setSoldOut(false);
    setSizeData({});
    setFormCat('');
+   setFormErr('');
    if(fileRef.current)fileRef.current.value='';
    await refresh();
    showOk('Collection added successfully.');
@@ -142,20 +294,58 @@ export default function Admin(){
   setBusy(false);
  }
 
- async function updateCategory(id,category){
-  setNotice(null);
-  const {error}=await db.from('collections').update({category}).eq('id',id);
-  if(error)return showErr(error.message);
-  await refresh();
-  showOk('Category updated.');
- }
-
- async function updateField(id,field,val,label){
-  setNotice(null);
-  const {error}=await db.from('collections').update({[field]:val||null}).eq('id',id);
-  if(error)return showErr(error.message);
-  await refresh();
-  showOk(`${label} updated.`);
+ async function saveEdit(e){
+  e.preventDefault();
+  if(!editingItem||!editState)return;
+  if(!editState.photos.length){
+   setEditState(s=>({...s,error:'Please keep at least one product photo.'}));
+   return;
+  }
+  if(!editState.category){
+   setEditState(s=>({...s,error:'Please select a category.'}));
+   return;
+  }
+  const v=validatePriceAndDesc(editState.price,editState.original_price,editState.note);
+  if(v.error){
+   setEditState(s=>({...s,error:v.error}));
+   return;
+  }
+  setSavingEdit(true);
+  try{
+   const urls=await uploadPhotoList(editState.photos);
+   const removedUrls=editState.origUrls.filter(u=>!urls.includes(u));
+   const showSN=hasSleeveAndNeck({category:editState.category});
+   const orderedSizes=SIZES.filter(sz=>editState.sizes.includes(sz));
+   const extraSizes=editState.sizes.filter(sz=>!SIZES.includes(sz));
+   const size_chart=[...orderedSizes,...extraSizes].map(sz=>{
+    const prev=editState.sizeMap[sz];
+    return prev?{size:sz,bust:prev.bust||'',waist:prev.waist||'',hip:prev.hip||'',length:prev.length||''}:{size:sz,bust:'',waist:'',hip:'',length:''};
+   });
+   const {error}=await db.from('collections').update({
+    image:urls[0]||null,
+    images:urls,
+    category:editState.category,
+    price:v.price,
+    original_price:v.originalPrice,
+    note:v.note,
+    size_chart:size_chart.length?size_chart:null,
+    colour:editState.colour||null,
+    fabric:editState.fabric||null,
+    sleeve:showSN?(editState.sleeve||null):null,
+    neck:showSN?(editState.neck||null):null,
+    occasion:editState.occasion||null
+   }).eq('id',editingItem.id);
+   if(error)throw error;
+   if(removedUrls.length)await deleteStorageUrls(removedUrls);
+   editState.photos.forEach(p=>{if(p.isNew)URL.revokeObjectURL(p.url)});
+   setEditingItem(null);
+   setEditState(null);
+   await refresh();
+   showOk('Collection updated.');
+  }catch(x){
+   setEditState(s=>({...s,error:x.message}));
+  }
+  setSavingEdit(false);
  }
 
  async function toggleSoldOut(c){
@@ -174,7 +364,8 @@ export default function Admin(){
   setNotice(null);
   const {error}=await db.from('collections').delete().eq('id',c.id);
   if(error)return showErr(error.message);
-  if(c.image)await db.storage.from('photos').remove([c.image.split('/').pop()]);
+  const urls=getItemImages(c);
+  if(urls.length)await deleteStorageUrls(urls);
   await refresh();
   showOk(`Removed "${label}".`);
  }
@@ -194,6 +385,14 @@ export default function Admin(){
   </div>
  </main>;
 
+ const editShowSN=editState?hasSleeveAndNeck({category:editState.category}):false;
+ const editIsOldCat=editState?.category&&!CATS.includes(editState.category);
+ const editIsOldCol=editState?.colour&&!COLOURS.includes(editState.colour);
+ const editIsOldFab=editState?.fabric&&!FABRICS.includes(editState.fabric);
+ const editIsOldSlv=editState?.sleeve&&!SLEEVES.includes(editState.sleeve);
+ const editIsOldNeck=editState?.neck&&!NECKS.includes(editState.neck);
+ const editIsOldOcc=editState?.occasion&&!OCCASIONS.includes(editState.occasion);
+
  return <main className="adm-shell">
   <header className="adm-bar">
    <div className="adm-brand">
@@ -212,23 +411,19 @@ export default function Admin(){
    <section className="adm-card">
     <h3 className="adm-card-title">Add New Collection</h3>
     <form className="adm-sections" onSubmit={add}>
-     <div className="adm-section">
-      <h4>Photo *</h4>
-      <div className="adm-upload">
-       <input ref={fileRef} id="adm-photo" name="photo" type="file" accept="image/*" onChange={onPhoto} className="adm-file-hidden"/>
-       {preview
-        ?<>
-         <img src={preview} alt="Preview" className="adm-preview"/>
-         <button type="button" className="adm-btn ghost-dark" onClick={()=>fileRef.current?.click()}>Change photo</button>
-        </>
-        :<label htmlFor="adm-photo" className="adm-upload-trigger">
-         <strong>Upload product photo</strong>
-         <span className="adm-upload-hint">3:4 portrait recommended · auto-resized under 300 KB</span>
-        </label>}
-      </div>
+     <div className="adm-section adm-span">
+      <h4>Photos * (up to {MAX_PHOTOS})</h4>
+      <PhotoStrip
+       photos={addPhotos}
+       inputId="adm-photo"
+       fileRef={fileRef}
+       onAdd={e=>addFilesTo(setAddPhotos,e.target.files,e.target)}
+       onRemove={i=>removePhotoAt(setAddPhotos,i)}
+       onSetMain={i=>setMainAt(setAddPhotos,i)}
+      />
      </div>
 
-     <div className="adm-section">
+     <div className="adm-section adm-span">
       <h4>Details</h4>
       <div className="adm-form">
        <label>Category *
@@ -237,7 +432,8 @@ export default function Admin(){
          {GROUPS.map(g=><optgroup key={g.slug} label={g.name}>{g.cats.map(c=><option key={c} value={c}>{c}</option>)}</optgroup>)}
         </select>
        </label>
-       <label>Price ₹ (optional)<input name="price" type="number" min="0" placeholder="Leave blank to hide"/></label>
+       <label>Price ₹ *<input name="price" type="number" min="1" step="any" placeholder="e.g. 899" required/></label>
+       <label>Original Price / MRP ₹ (optional)<input name="original_price" type="number" min="1" step="any" placeholder="e.g. 1299"/><small className="adm-hint">For offers: shown struck through if higher than Price</small></label>
        <label>Item code (optional)<input name="item_code" placeholder="e.g. WP-104"/></label>
        <label>Fabric (optional)
         <select name="fabric" defaultValue="">
@@ -269,8 +465,9 @@ export default function Admin(){
          {OCCASIONS.map(v=><option key={v} value={v}>{v}</option>)}
         </select>
        </label>
-       <label className="adm-span">Description (optional)<textarea name="note" rows="3" placeholder="Fit, work or occasion details"/></label>
+       <label className="adm-span">Description *<textarea name="note" rows="3" placeholder="Fit, work or occasion details" required/></label>
       </div>
+      {formErr&&<p className="adm-field-err" role="alert">{formErr}</p>}
      </div>
 
      <div className="adm-section adm-span">
@@ -306,67 +503,124 @@ export default function Admin(){
    <h2 className="adm-heading">Collections ({items.length})</h2>
    {items.length===0
     ?<p className="adm-empty">No collections yet. Add your first piece above.</p>
-    :<div className="adm-grid">
+    :<div className="agrid">
      {items.map(c=>{
-      const label=c.name||c.category||'Collection';
-      const isOld=c.category&&!CATS.includes(c.category);
-      const isOldCol=c.colour&&!COLOURS.includes(c.colour);
-      const isOldFab=c.fabric&&!FABRICS.includes(c.fabric);
-      const isOldSlv=c.sleeve&&!SLEEVES.includes(c.sleeve);
-      const isOldNeck=c.neck&&!NECKS.includes(c.neck);
-      const isOldOcc=c.occasion&&!OCCASIONS.includes(c.occasion);
-      const showSN=hasSleeveAndNeck({category:c.category||''});
-      const sizes=Array.isArray(c.size_chart)?c.size_chart.map(r=>r.size).join(', '):'';
-      return <article className="adm-item" key={c.id}>
-       <div className="adm-item-pic">
-        {c.image
-         ?<img src={c.image} alt={label} loading="lazy"/>
+      const label=c.category||c.name||'Uncategorized';
+      const imgs=getItemImages(c);
+      const offer=getOfferInfo(c.price,c.original_price);
+      const sizes=Array.isArray(c.size_chart)?c.size_chart.map(r=>r?.size).filter(Boolean).join(', '):'';
+      return <article className="acard" key={c.id}>
+       <div className="acard-pic">
+        {imgs[0]
+         ?<img src={imgs[0]} alt={label} loading="lazy"/>
          :<img src="/logo.png" alt="" className="is-logo"/>}
         <span className={`adm-status${c.sold_out?' is-sold':''}`}>{c.sold_out?'Sold out':'Available'}</span>
        </div>
-       <div className="adm-item-body">
-        <strong>{label}</strong>
-        {c.name&&<span className="adm-item-cat">{c.category||'Uncategorized'}</span>}
-        {sizes&&<span className="adm-item-sizes">Sizes: {sizes}</span>}
-        {c.price!=null&&c.price!==''&&<span className="adm-item-price">₹{c.price}</span>}
-        <select aria-label={`Category for ${label}`} value={c.category||''} onChange={e=>updateCategory(c.id,e.target.value)}>
-         <option value="">Category</option>
-         {isOld&&<option value={c.category}>{c.category} (old)</option>}
-         {GROUPS.map(g=><optgroup key={g.slug} label={g.name}>{g.cats.map(cat=><option key={cat} value={cat}>{cat}</option>)}</optgroup>)}
-        </select>
-        <select aria-label={`Colour for ${label}`} value={c.colour||''} onChange={e=>updateField(c.id,'colour',e.target.value,'Colour')}>
-         <option value="">Colour</option>
-         {isOldCol&&<option value={c.colour}>{c.colour} (old)</option>}
-         {COLOURS.map(col=><option key={col} value={col}>{col}</option>)}
-        </select>
-        <select aria-label={`Fabric for ${label}`} value={c.fabric||''} onChange={e=>updateField(c.id,'fabric',e.target.value,'Fabric')}>
-         <option value="">Fabric</option>
-         {isOldFab&&<option value={c.fabric}>{c.fabric} (old)</option>}
-         {FABRICS.map(v=><option key={v} value={v}>{v}</option>)}
-        </select>
-        {showSN&&<select aria-label={`Sleeve for ${label}`} value={c.sleeve||''} onChange={e=>updateField(c.id,'sleeve',e.target.value,'Sleeve')}>
-         <option value="">Sleeve</option>
-         {isOldSlv&&<option value={c.sleeve}>{c.sleeve} (old)</option>}
-         {SLEEVES.map(v=><option key={v} value={v}>{v}</option>)}
-        </select>}
-        {showSN&&<select aria-label={`Neck for ${label}`} value={c.neck||''} onChange={e=>updateField(c.id,'neck',e.target.value,'Neck')}>
-         <option value="">Neck</option>
-         {isOldNeck&&<option value={c.neck}>{c.neck} (old)</option>}
-         {NECKS.map(v=><option key={v} value={v}>{v}</option>)}
-        </select>}
-        <select aria-label={`Occasion for ${label}`} value={c.occasion||''} onChange={e=>updateField(c.id,'occasion',e.target.value,'Occasion')}>
-         <option value="">Occasion</option>
-         {isOldOcc&&<option value={c.occasion}>{c.occasion} (old)</option>}
-         {OCCASIONS.map(v=><option key={v} value={v}>{v}</option>)}
-        </select>
-        <div className="adm-item-actions">
-         <button className="adm-toggle" type="button" onClick={()=>toggleSoldOut(c)}>{c.sold_out?'Mark available':'Sold out'}</button>
-         <button className="adm-remove" type="button" onClick={()=>remove(c)}>Remove</button>
+       <div className="acard-body">
+        <strong className="acard-cat">{label}</strong>
+        {offer.sellingStr&&<div className="acard-price">
+         <span>{offer.sellingStr}</span>
+         {offer.hasOffer&&<del>{offer.origStr}</del>}
+        </div>}
+        {sizes&&<p className="acard-sizes">{sizes}</p>}
+        <div className="acard-actions">
+         <button type="button" className="acard-btn" onClick={()=>startEdit(c)}>Edit</button>
+         <button type="button" className="acard-btn" onClick={()=>toggleSoldOut(c)}>{c.sold_out?'Available':'Sold out'}</button>
+         <button type="button" className="acard-btn is-del" aria-label={`Remove ${label}`} title="Remove" onClick={()=>remove(c)}>{TRASH_ICON}</button>
         </div>
        </div>
       </article>;
      })}
     </div>}
   </div>
+
+  {editingItem&&editState&&<div className="amodal-shade" onClick={closeEdit}>
+   <form className="amodal" role="dialog" aria-modal="true" aria-label="Edit collection" onClick={e=>e.stopPropagation()} onSubmit={saveEdit}>
+    <div className="amodal-head">
+     <h3>Edit Collection</h3>
+     <button type="button" className="amodal-x" aria-label="Close" onClick={closeEdit}>✕</button>
+    </div>
+    <div className="amodal-body">
+     <div className="amodal-photos">
+      <span className="amodal-lbl">Photos * (up to {MAX_PHOTOS})</span>
+      <PhotoStrip
+       photos={editState.photos}
+       inputId="adm-edit-photo"
+       fileRef={editFileRef}
+       onAdd={e=>addFilesTo(fn=>setEditState(s=>({...s,photos:fn(s.photos),error:''})),e.target.files,e.target)}
+       onRemove={i=>removePhotoAt(fn=>setEditState(s=>({...s,photos:fn(s.photos),error:''})),i)}
+       onSetMain={i=>setMainAt(fn=>setEditState(s=>({...s,photos:fn(s.photos),error:''})),i)}
+      />
+     </div>
+     <div className="amodal-grid">
+      <label>Category *
+       <select value={editState.category} onChange={e=>setEditState(s=>({...s,category:e.target.value,error:''}))} required>
+        <option value="" disabled>Select category</option>
+        {editIsOldCat&&<option value={editState.category}>{editState.category} (old)</option>}
+        {GROUPS.map(g=><optgroup key={g.slug} label={g.name}>{g.cats.map(cat=><option key={cat} value={cat}>{cat}</option>)}</optgroup>)}
+       </select>
+      </label>
+      <label>Price ₹ *
+       <input type="number" min="1" step="any" value={editState.price} onChange={e=>setEditState(s=>({...s,price:e.target.value,error:''}))} required/>
+      </label>
+      <label>MRP / Original Price ₹ (optional)
+       <input type="number" min="1" step="any" placeholder="Clear to remove offer" value={editState.original_price} onChange={e=>setEditState(s=>({...s,original_price:e.target.value,error:''}))}/>
+      </label>
+      <label>Colour
+       <select value={editState.colour} onChange={e=>setEditState(s=>({...s,colour:e.target.value}))}>
+        <option value="">None</option>
+        {editIsOldCol&&<option value={editState.colour}>{editState.colour} (old)</option>}
+        {COLOURS.map(col=><option key={col} value={col}>{col}</option>)}
+       </select>
+      </label>
+      <label>Fabric
+       <select value={editState.fabric} onChange={e=>setEditState(s=>({...s,fabric:e.target.value}))}>
+        <option value="">None</option>
+        {editIsOldFab&&<option value={editState.fabric}>{editState.fabric} (old)</option>}
+        {FABRICS.map(v=><option key={v} value={v}>{v}</option>)}
+       </select>
+      </label>
+      <label>Occasion
+       <select value={editState.occasion} onChange={e=>setEditState(s=>({...s,occasion:e.target.value}))}>
+        <option value="">None</option>
+        {editIsOldOcc&&<option value={editState.occasion}>{editState.occasion} (old)</option>}
+        {OCCASIONS.map(v=><option key={v} value={v}>{v}</option>)}
+       </select>
+      </label>
+      {editShowSN&&<label>Sleeve
+       <select value={editState.sleeve} onChange={e=>setEditState(s=>({...s,sleeve:e.target.value}))}>
+        <option value="">None</option>
+        {editIsOldSlv&&<option value={editState.sleeve}>{editState.sleeve} (old)</option>}
+        {SLEEVES.map(v=><option key={v} value={v}>{v}</option>)}
+       </select>
+      </label>}
+      {editShowSN&&<label>Neck
+       <select value={editState.neck} onChange={e=>setEditState(s=>({...s,neck:e.target.value}))}>
+        <option value="">None</option>
+        {editIsOldNeck&&<option value={editState.neck}>{editState.neck} (old)</option>}
+        {NECKS.map(v=><option key={v} value={v}>{v}</option>)}
+       </select>
+      </label>}
+      <label className="amodal-span">Description *
+       <textarea rows="3" value={editState.note} onChange={e=>setEditState(s=>({...s,note:e.target.value,error:''}))} required/>
+      </label>
+      <div className="amodal-span">
+       <span className="amodal-lbl">Sizes</span>
+       <div className="adm-size-checks">
+        {SIZES.map(sz=><label key={sz} className={`adm-size-pill${editState.sizes.includes(sz)?' on':''}`}>
+         <input type="checkbox" checked={editState.sizes.includes(sz)} onChange={()=>toggleEditSize(sz)}/>
+         <span>{sz}</span>
+        </label>)}
+       </div>
+      </div>
+     </div>
+     {editState.error&&<p className="adm-field-err" role="alert">{editState.error}</p>}
+    </div>
+    <div className="amodal-foot">
+     <button type="button" className="amodal-cancel" onClick={closeEdit}>Cancel</button>
+     <button type="submit" className="amodal-save" disabled={savingEdit}>{savingEdit?'Saving…':'Save'}</button>
+    </div>
+   </form>
+  </div>}
  </main>;
 }

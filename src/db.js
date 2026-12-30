@@ -13,6 +13,15 @@ export const assetProducts=Object.entries(assetFiles).map(([path,image])=>{
  return {id:`asset:${path}`,name:category,category,note:category,price:null,image};
 });
 
+export function getItemImages(item){
+ if(!item)return [];
+ if(Array.isArray(item.images)&&item.images.length){
+  const list=item.images.filter(Boolean);
+  if(list.length)return list;
+ }
+ return item.image?[item.image]:[];
+}
+
 export async function load(){
  if(!db)return demo;
  const {data,error}=await db.from('collections').select('*').order('created_at',{ascending:false});
